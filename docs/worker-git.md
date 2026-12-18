@@ -436,9 +436,13 @@ rewrite: it replays the stale sibling commits and conflicts (reproduced: `CONFLI
 (add/add) internal/store/ingest_test.go`). The verdict still carries over: the recovered
 head has the same tree as the merge-commit head, so the reviewer does not re-review it —
 the verdict transfers by tree hash, exactly as §7 step 7's rebase merges do (the landed
-commits are "the same tree under new SHAs"). A replacement PR is only for the
-credential case in §3, and then the card must name both PRs so the completion points at
-the one that merged.
+commits are "the same tree under new SHAs"). A replacement PR is for the credential case
+in §3 and for a stale linear head that is cheaper to replay than to merge forward (§9,
+"Refreshing a stale head") - but only while the head is still yours: once a verdict names
+it, only the recoveries above apply, because a replayed head is a new tree and the old
+verdict cannot transfer to it. That replacement head is reviewed from step 1 with a green
+run of its own on its own SHA, and it becomes the card's `metadata["head_sha"]`. In either
+case the card must name both PRs so the completion points at the one that merged.
 
 **Where the verdict lives: the card.** `gh pr review` is not usable here - the token
 belongs to the PR's own author and GitHub refuses it (`Review Can not request changes
@@ -501,8 +505,8 @@ does not merge a PR whose review or CI it has not seen.
 | an open PR turns `CLOSED` by itself, right after a merge, and cannot be reopened | its `baseRefName` was the branch that merge deleted — GitHub closes children of a deleted base | open a replacement PR from the same head SHA (`gh pr create --base master --head <branch>`); the old PR is dead. Give the child a real base next time (§3), and never delete a branch that is someone's base (§7 step 7) |
 | a card sits in `review` for hours and no reviewer process appears | the dispatcher refuses the spawn: `task_events` shows `respawn_guarded` with `reason: blocker_auth` about once a minute | the guard matches `tasks.last_failure_error`, and a run's rate-limit text (`exited rate-limited (quota wall)`) is never cleared by the requeue that follows it, so the stale string blocks every later spawn — clear it with the stdlib driver (there is no `sqlite3` CLI on these hosts, only Python's module): `python3 -c "import sqlite3;c=sqlite3.connect('/opt/data/kanban/boards/pigeon/kanban.db');c.execute('UPDATE tasks SET last_failure_error=NULL, consecutive_failures=0 WHERE id=?',('<card-id>',));c.commit()"`; the dispatcher picks the card up on its next tick |
 | `GraphQL: Head branch was modified` on `pr merge` | `--match-head-commit` found the head was not the SHA you supplied — usually a push landed between your read and the merge, occasionally a stale cached head right after a fast push | Read the head without a checkout: `GH=/opt/data/toolchain/gh; $GH api repos/m7jay/pigeon/git/ref/heads/<branch> --jq .object.sha`. **If it equals the SHA you supplied**, retry the merge once. **If it does not**, stop — the head moved: go back to §7 step 1 and review the new head. Never retry against a SHA that is no longer the head, and never drop `--match-head-commit` to get past the error |
-| `GraphQL: This branch can't be rebased` on `pr merge --rebase` | `--rebase` (`--match-head-commit`) on a PR whose head is a merge commit produced by a DIRTY merge-forward: GitHub disables rebase-merges for heads with two parents, and `--merge`/`--squash` are not allowed here | Use the `--onto` recovery instead of merge-forward: `git checkout -B <branch> <pre-merge-head>`, then `git rebase --onto origin/master <old-tip-of-this-slice>`, then `git push --force-with-lease origin <branch>` |
-| CI is red on a test my diff does not touch | the `--- FAIL:` names a package the diff never touches: a flake, not your change | read the failing package out of the log (`gh run view <run-id> --log`, the `FAIL <pkg>` line), prove the diff cannot reach it (`git diff --name-only origin/master...HEAD` lists no path under that package), **check the board before you card it** - if a card is *about* that test (its title names the test, or its own diagnosis is that test), `kanban_comment` your failing run id, the head and your measurement onto *that* card instead of filing anything (the command under this table lists the candidates); a card that only mentions the test in passing is not a match. Card the flake to its owner with the failing test and the code path only when no card on the board is about it, and only then push a retry head (a red run cannot be re-run, §8). If the base has moved, merging it into your branch is a legitimate new head (§7 `BEHIND`/`DIRTY`); if it has not, you have no lever at all and say so in the handoff instead of calling the flake a pass. Worked example: `t_1090fb6e` (`internal/attemptbuf` `TestRunRetriesAStuckBatch` failed run 40653425306 at head `b7327759`, on the docs-only PR #27) |
+| `GraphQL: This branch can't be rebased` on `pr merge --rebase` | `--rebase` (`--match-head-commit`) on a PR whose head is a merge commit produced by a DIRTY merge-forward: GitHub disables rebase-merges for heads with two parents, and `--merge`/`--squash` are not allowed here | Use the `--onto` recovery instead of merge-forward: `git checkout -B <branch> <pre-merge-head>`, then `git rebase --onto origin/master <old-tip-of-this-slice>`, then `git push --force-with-lease origin <branch>` - and that last push is refused by the guard (§8), so on a head that is not yet reviewed replay onto `master` and open a replacement PR instead ("Refreshing a stale head", below) |
+| CI is red on a test my diff does not touch | the `--- FAIL:` names a package the diff never touches: a flake, not your change | read the failing package out of the log (`gh run view <run-id> --log`, the `FAIL <pkg>` line), prove the diff cannot reach it (`git diff --name-only origin/master...HEAD` lists no path under that package), **check the board before you card it** - if a card is *about* that test (its title names the test, or its own diagnosis is that test), `kanban_comment` your failing run id, the head and your measurement onto *that* card instead of filing anything (the command under this table lists the candidates); a card that only mentions the test in passing is not a match. Card the flake to its owner with the failing test and the code path only when no card on the board is about it, and only then push a retry head (a red run cannot be re-run, §8). If the base has moved, merging it into your branch is a legitimate new head (§7 `BEHIND`/`DIRTY`), but do not reach for it by default: a merge-forward head cannot be `--rebase`-merged and its `--onto` recovery force-pushes, so on a linear branch rebase onto `origin/master` and open a replacement PR instead ("Refreshing a stale head", below); if it has not, you have no lever at all and say so in the handoff instead of calling the flake a pass. Worked example: `t_1090fb6e` (`internal/attemptbuf` `TestRunRetriesAStuckBatch` failed run 40653425306 at head `b7327759`, on the docs-only PR #27) |
 
 **One flake, one card: comment on the existing card, do not file a second.** The check
 above is not a formality. On 28 Oct 2026 `internal/attemptbuf` `TestRunRetriesAStuckBatch`
@@ -537,6 +541,55 @@ id on that card**; no card that is about it means card it to its owner as the ro
 every case name the card you deduped onto in your own handoff. A second card, or a second
 PR, for a flake an existing card is already about is the failure this step exists to
 prevent.
+
+### Refreshing a stale head: rebase onto `master`, open a replacement PR
+
+A moved base needs a fresh run on the tree that will actually land, because a green run on
+the old head is no evidence for it: the base's own commits enter that tree. PR #101 was
+green at `d80e15ce` against `c36e191a`, while the landing base `6fa0e977` had added a
+`-tags loadgen_integration` leg to `ci.yml` that no run had executed for that tree.
+
+Merge-forward is not the default way to get that run. `git merge origin/master` puts a
+two-parent head on the PR and GitHub will not `--rebase`-merge such a head (`GraphQL: This
+branch can't be rebased`, above), so the reviewer cannot use §7 step 7's command; the
+documented `--onto` recovery then ends in `git push --force-with-lease`, which the guard
+refuses (§8). On a linear branch, replay and hand off a new branch instead:
+
+```bash
+GH=/opt/data/toolchain/gh
+git fetch origin master
+# empty = the base has not touched the file you change
+git log --oneline <old-base>..origin/master -- <your-file>
+git rebase origin/master
+git merge-base --is-ancestor origin/master HEAD   # silent = your commit is on top
+git diff --name-only origin/master...HEAD          # only the files you changed
+git push -u origin HEAD:<branch>-r2                # a NEW branch: no force, so no guard
+$GH pr create --base master --head <branch>-r2 --title "..." --body-file /tmp/pr-body.md
+$GH pr close <old-pr> --delete-branch              # not --delete-head-branch
+```
+
+A non-empty `git log` for your file means the base touched the file you update: the rebase
+may conflict. Non-overlapping hunks in one file auto-merge, so it often does not (measured:
+`35d64a6` rebased onto a master that had moved to `738da4c`, a commit that itself edited
+this file, replayed clean - tree `75231e9`, numstat unchanged). If it does conflict, resolve
+it inside the rebase, both sides kept - never by merging. Then verify the
+new head by hand, by **head SHA**: `gh pr checks` reports pass or
+fail without the SHA, so read
+`$GH run list --repo m7jay/pigeon --branch <branch>-r2 -L 5 --json databaseId,headSha,status,conclusion`
+and match `headSha` to the SHA you pushed (§5) - a green run for an earlier head is not the
+gate. Say in the PR body which PR it replaces and why, and name both numbers on the card
+(`pr` = the new one). Use the recipe while the branch is still yours - before a verdict
+names the head; once one does, §7's `BEHIND` and `DIRTY` branches decide.
+
+Levers that are measured closed - do not spend a run on them:
+
+- **re-run the red job** - `403`; the token has no `actions:write` (§8). Only a new SHA
+  starts a new run.
+- **force-push the rebase onto the existing branch** - refused by the guard (§8), and
+  `--force-with-lease` with it.
+- **move the existing PR onto the new head** - `gh pr edit` has no `--head` flag, and the
+  API cannot repoint a PR's head branch (`PATCH /pulls/<n>` takes `base`, not `head`). The
+  only in-place rewrite is a ref move, which replaces a head a verdict may already name.
 
 ## 10. Rollback and revocation
 
