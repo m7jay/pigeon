@@ -499,6 +499,7 @@ does not merge a PR whose review or CI it has not seen.
 | `gh: command not found` | `gh` is not on `PATH` (§8) | call `/opt/data/toolchain/gh`, or export `PATH` inline for that one command |
 | `Authentication failed` on push | profile `hosts.yml` missing, or `$HOME` not the profile home | `GH=/opt/data/toolchain/gh; HOME=$HOME $GH auth status` |
 | helper prints nothing | `gh` unresolvable inside the git helper | keep the helper path absolute in `.gitconfig` |
+| `fatal: could not read Password for 'https://***@github.com': terminal prompts disabled` (exit 128) on push, while `git fetch`/`git ls-remote` still work | `remote.origin.url` carries a token as the URL **userinfo**; git asks the helper for a password *for that username*, gets nothing, then prompts, which unattended mode forbids. The embedded token can be dead (401) and reads still pass, so it surfaces only at push time | `git config --get remote.origin.url` must be credential-less; repair with `git remote set-url origin https://github.com/m7jay/pigeon.git` in `/opt/data/workspace/projects/pigeon`, then prove a dry-run push from two worktrees |
 | commits show `Jayachandra` | repo-local `user.name` wins over `~/.gitconfig` | set `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for the command (§6) |
 | `403` on `check-runs` | that profile's `gh` login lacks `checks:read` - scopes are per token, so a rotated or different token can differ | re-check that token's permissions and re-run the one call in §1; measured 2026-12-18, all four profiles return `200` |
 | `/commits/<sha>/status` shows `pending`, `total_count: 0` | legacy commit statuses - Actions results are not written there | read `/commits/<sha>/check-runs` instead (§1); it is not evidence that no CI ran |
@@ -541,6 +542,49 @@ id on that card**; no card that is about it means card it to its owner as the ro
 every case name the card you deduped onto in your own handoff. A second card, or a second
 PR, for a flake an existing card is already about is the failure this step exists to
 prevent.
+
+**The push-only `could not read Password` row in the table above is a remote-URL problem, and it is
+diagnosable without printing the secret.** Two checks settle it. Form first: an `https://` remote
+is clean only if its authority carries no `@` - report the userinfo **length**, never the userinfo
+itself. Then identity: sha256 the userinfo and the `oauth_token` value from the profile's
+`hosts.yml`, and compare the two digests (strip the key and the trailing newline from the
+`hosts.yml` value before hashing, or they can never match). Equal digests mean the URL holds the
+*current* token, so this is a leak to rotate, not a config to tidy; different digests mean it
+holds some other token - a rotated-away one, or another account's live one - and either way a
+credential is sitting outside the store. Whichever it is, that userinfo cannot authenticate a
+push: git presents it as a **username**, the helper answers only for the account name, and that
+is why `fetch` and `ls-remote` succeed against the public remote while the push is refused.
+
+```bash
+url=$(git config --get remote.origin.url)
+case "$url" in
+https://*)
+  auth=${url#*://}; auth=${auth%%/*}; info=${auth%%@*}
+  if [ "$info" != "$auth" ]; then          # an '@' in the authority = userinfo present
+    echo "BAD: origin URL carries userinfo (${#info} chars) - do not echo it"
+    a=$(printf %s "$info" | sha256sum | cut -d' ' -f1)
+    b=$(sed -n 's/^[[:space:]]*oauth_token:[[:space:]]*//p' "$HOME/.config/gh/hosts.yml" | \
+        head -1 | tr -d '\r\n' | sha256sum | cut -d' ' -f1)
+    if [ "$a" = "$b" ]; then
+      echo "  digest == hosts.yml token digest: the current token is in the URL - rotate it"
+    else
+      echo "  digest != hosts.yml token digest: not this profile's current token; still a leak"
+    fi
+  else
+    echo "ok: remote.origin.url has no userinfo"
+  fi
+  ;;
+*) echo "not an https remote: no URL userinfo to check here" ;;
+esac
+```
+
+That is the concrete reason the habit is banned rather than merely discouraged: a token in a URL
+is a secret living outside the credential store, so no rotation and no `gh auth login` ever
+rewrites it, and the breakage it eventually causes names no token at all - it looks like a
+credential-helper fault on a machine whose helper is fine. The repair is one line and needs no
+new token: `git remote set-url origin https://github.com/m7jay/pigeon.git` in the shared checkout
+(every worktree shares that `.git/config`), after which `git config --get remote.origin.url` is
+credential-less and the per-profile helper is the only token source again.
 
 ### Refreshing a stale head: rebase onto `master`, open a replacement PR
 
