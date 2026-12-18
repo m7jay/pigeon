@@ -495,6 +495,7 @@ does not merge a PR whose review or CI it has not seen.
 | `gh: command not found` | `gh` is not on `PATH` (§8) | call `/opt/data/toolchain/gh`, or export `PATH` inline for that one command |
 | `Authentication failed` on push | profile `hosts.yml` missing, or `$HOME` not the profile home | `GH=/opt/data/toolchain/gh; HOME=$HOME $GH auth status` |
 | helper prints nothing | `gh` unresolvable inside the git helper | keep the helper path absolute in `.gitconfig` |
+| `fatal: could not read Password for 'https://***@github.com': terminal prompts disabled` (exit 128) on push, while `git fetch`/`git ls-remote` still work | `remote.origin.url` carries a token as the URL **userinfo**; git asks the helper for a password *for that username*, gets nothing, then prompts, which unattended mode forbids. The embedded token can be dead (401) and reads still pass, so it surfaces only at push time | `git config --get remote.origin.url` must be credential-less; repair with `git remote set-url origin https://github.com/m7jay/pigeon.git` in `/opt/data/workspace/projects/pigeon`, then prove a dry-run push from two worktrees |
 | commits show `Jayachandra` | repo-local `user.name` wins over `~/.gitconfig` | set `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for the command (§6) |
 | `403` on `check-runs` | that profile's `gh` login lacks `checks:read` - scopes are per token, so a rotated or different token can differ | re-check that token's permissions and re-run the one call in §1; measured 2026-12-18, all four profiles return `200` |
 | `/commits/<sha>/status` shows `pending`, `total_count: 0` | legacy commit statuses - Actions results are not written there | read `/commits/<sha>/check-runs` instead (§1); it is not evidence that no CI ran |
@@ -503,6 +504,44 @@ does not merge a PR whose review or CI it has not seen.
 | `GraphQL: Head branch was modified` on `pr merge` | `--match-head-commit` found the head was not the SHA you supplied — usually a push landed between your read and the merge, occasionally a stale cached head right after a fast push | Read the head without a checkout: `GH=/opt/data/toolchain/gh; $GH api repos/m7jay/pigeon/git/ref/heads/<branch> --jq .object.sha`. **If it equals the SHA you supplied**, retry the merge once. **If it does not**, stop — the head moved: go back to §7 step 1 and review the new head. Never retry against a SHA that is no longer the head, and never drop `--match-head-commit` to get past the error |
 | `GraphQL: This branch can't be rebased` on `pr merge --rebase` | `--rebase` (`--match-head-commit`) on a PR whose head is a merge commit produced by a DIRTY merge-forward: GitHub disables rebase-merges for heads with two parents, and `--merge`/`--squash` are not allowed here | Use the `--onto` recovery instead of merge-forward: `git checkout -B <branch> <pre-merge-head>`, then `git rebase --onto origin/master <old-tip-of-this-slice>`, then `git push --force-with-lease origin <branch>` |
 | CI is red on a test my diff does not touch | the `--- FAIL:` names a package the diff never touches: a flake, not your change | read the failing package out of the log (`gh run view <run-id> --log`, the `FAIL <pkg>` line), prove the diff cannot reach it (`git diff --name-only origin/master...HEAD` lists no path under that package), **check the board before you card it** - if a card is *about* that test (its title names the test, or its own diagnosis is that test), `kanban_comment` your failing run id, the head and your measurement onto *that* card instead of filing anything (the command under this table lists the candidates); a card that only mentions the test in passing is not a match. Card the flake to its owner with the failing test and the code path only when no card on the board is about it, and only then push a retry head (a red run cannot be re-run, §8). If the base has moved, merging it into your branch is a legitimate new head (§7 `BEHIND`/`DIRTY`); if it has not, you have no lever at all and say so in the handoff instead of calling the flake a pass. Worked example: `t_1090fb6e` (`internal/attemptbuf` `TestRunRetriesAStuckBatch` failed run 40653425306 at head `b7327759`, on the docs-only PR #27) |
+
+**A push-only `could not read Password` is a remote-URL problem, and it is diagnosable without
+printing the secret.** Two readings settle it. Shape first: `remote.origin.url` is
+credential-less only when its authority contains no `@` - report the userinfo **length**, never
+the userinfo itself. Then identity: digest the URL userinfo and the `oauth_token` value from the
+profile's `hosts.yml`, and compare the digests (strip the key and the trailing newline from the
+`hosts.yml` value before hashing, or the two can never match). Equal digests mean the URL holds
+the *current* token, which makes this a leak to rotate rather than a config to tidy; different
+digests mean it holds a token that has already been rotated away. Either way that credential
+cannot authenticate a push, because git presents a bare userinfo as a **username** and the helper
+answers only for the account name - which is why `fetch` and `ls-remote` still succeed on a public
+repository while push cannot.
+
+```bash
+url=$(git config --get remote.origin.url)
+auth=${url#*://}; auth=${auth%%/*}; info=${auth%%@*}
+if [ "$info" != "$auth" ]; then            # an '@' in the authority = userinfo present
+  echo "BAD: origin URL carries userinfo (${#info} chars) - do not echo it"
+  a=$(printf %s "$info" | sha256sum | cut -d' ' -f1)
+  b=$(sed -n 's/^[[:space:]]*oauth_token:[[:space:]]*//p' "$HOME/.config/gh/hosts.yml" | \
+      head -1 | tr -d '\r\n' | sha256sum | cut -d' ' -f1)
+  if [ "$a" = "$b" ]; then
+    echo "  digest == hosts.yml token digest: the current token is in the URL - rotate it"
+  else
+    echo "  digest != hosts.yml token digest: a rotated-away token is in the URL"
+  fi
+else
+  echo "ok: remote.origin.url has no userinfo"
+fi
+```
+
+That is the concrete reason the habit is banned rather than merely discouraged: a token in a URL
+is a secret living outside the credential store, so no rotation and no `gh auth login` ever
+rewrites it, and the breakage it eventually causes names no token at all - it looks like a
+credential-helper fault on a machine whose helper is fine. The repair is one line and needs no
+new token: `git remote set-url origin https://github.com/m7jay/pigeon.git` in the shared checkout
+(every worktree shares that `.git/config`), after which `git config --get remote.origin.url` is
+credential-less and the per-profile helper is the only token source again.
 
 **One flake, one card: comment on the existing card, do not file a second.** The check
 above is not a formality. On 28 Oct 2026 `internal/attemptbuf` `TestRunRetriesAStuckBatch`
