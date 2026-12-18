@@ -27,17 +27,38 @@ environment — that is what `git push` and `gh pr create` rely on. `GH_TOKEN` i
 environment. Neither is in the repository, so a leaked token is never a git-history
 rewrite.
 
-The token is a fine-grained PAT owned by `m7jay`. It can push, open PRs, and read
-Actions runs. It **cannot** read check runs:
+The token is a fine-grained PAT owned by `m7jay`. It can push, open PRs, read
+Actions runs, and read check runs - `checks:read` is granted. Measured 2026-12-18
+from all four profiles (`pigeon-dev`, `pigeon-ops`, `pigeon-arch`, `pigeon-rev`), each
+answering `200` with the same result:
 
 ```
-$ gh api repos/m7jay/pigeon/commits/<sha>/check-runs
-gh: Resource not accessible by personal access token (HTTP 403)   # no checks:read
+$ GH=/opt/data/toolchain/gh
+$ $GH api repos/m7jay/pigeon/commits/d80e15ce/check-runs \
+    --jq '[.total_count, .check_runs[].name]'
+[2,"test","GitGuardian Security Checks"]
 ```
 
-Because of that, kanban's built-in completion-contract gate cannot verify CI, so
-**cards stay `local-only`** and a worker verifies CI by hand (§5). Do not switch a
-card to a PR-URL completion contract — the gate will block forever on that 403.
+It is the same token the doc describes: the four profiles' `gh` credential stores hold
+an identical `oauth_token` (compare the hash, never the value - `grep -m1 oauth_token
+<profile>/home/.config/gh/hosts.yml | sha256sum`), and `gh auth status` names the same
+`m7jay` account. Re-run that one `check-runs` call before relying on this paragraph;
+token scopes are external state that can change without this file changing.
+
+Cards still stay `local-only`, for a reason independent of the token: kanban's
+completion-contract gate accepts a PR contract only against the checks the repository
+**marks required**, and `master` has none. Read it back with
+`gh api repos/m7jay/pigeon/branches/master/protection` (`404 Branch not protected`) and
+`gh api repos/m7jay/pigeon/rules/branches/master` (`[]`); the gate's own collector for a
+PR contract then returns `required: []` and `No repository-required checks are
+configured; explicitly use a local-only contract for non-CI tasks.` So a worker verifies
+CI by hand (§5), and a PR-URL contract would not pass - not because of a 403, but because
+there is nothing configured for the gate to check. If a required check is ever added, the
+`check-runs` read it needs already works.
+
+Do not confuse the two endpoints: `/commits/<sha>/status` (legacy commit statuses) still
+answers `state: pending`, `total_count: 0` on a commit whose Actions runs are green.
+Actions results appear only on `/commits/<sha>/check-runs`.
 
 Check the wiring before you start. Neither command prints the token:
 
@@ -475,7 +496,8 @@ does not merge a PR whose review or CI it has not seen.
 | `Authentication failed` on push | profile `hosts.yml` missing, or `$HOME` not the profile home | `GH=/opt/data/toolchain/gh; HOME=$HOME $GH auth status` |
 | helper prints nothing | `gh` unresolvable inside the git helper | keep the helper path absolute in `.gitconfig` |
 | commits show `Jayachandra` | repo-local `user.name` wins over `~/.gitconfig` | set `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for the command (§6) |
-| `403` on `check-runs` | token has no `checks:read` | expected — verify CI by hand (§5) |
+| `403` on `check-runs` | that profile's `gh` login lacks `checks:read` - scopes are per token, so a rotated or different token can differ | re-check that token's permissions and re-run the one call in §1; measured 2026-12-18, all four profiles return `200` |
+| `/commits/<sha>/status` shows `pending`, `total_count: 0` | legacy commit statuses - Actions results are not written there | read `/commits/<sha>/check-runs` instead (§1); it is not evidence that no CI ran |
 | an open PR turns `CLOSED` by itself, right after a merge, and cannot be reopened | its `baseRefName` was the branch that merge deleted — GitHub closes children of a deleted base | open a replacement PR from the same head SHA (`gh pr create --base master --head <branch>`); the old PR is dead. Give the child a real base next time (§3), and never delete a branch that is someone's base (§7 step 7) |
 | a card sits in `review` for hours and no reviewer process appears | the dispatcher refuses the spawn: `task_events` shows `respawn_guarded` with `reason: blocker_auth` about once a minute | the guard matches `tasks.last_failure_error`, and a run's rate-limit text (`exited rate-limited (quota wall)`) is never cleared by the requeue that follows it, so the stale string blocks every later spawn — clear it with the stdlib driver (there is no `sqlite3` CLI on these hosts, only Python's module): `python3 -c "import sqlite3;c=sqlite3.connect('/opt/data/kanban/boards/pigeon/kanban.db');c.execute('UPDATE tasks SET last_failure_error=NULL, consecutive_failures=0 WHERE id=?',('<card-id>',));c.commit()"`; the dispatcher picks the card up on its next tick |
 | `GraphQL: Head branch was modified` on `pr merge` | `--match-head-commit` found the head was not the SHA you supplied — usually a push landed between your read and the merge, occasionally a stale cached head right after a fast push | Read the head without a checkout: `GH=/opt/data/toolchain/gh; $GH api repos/m7jay/pigeon/git/ref/heads/<branch> --jq .object.sha`. **If it equals the SHA you supplied**, retry the merge once. **If it does not**, stop — the head moved: go back to §7 step 1 and review the new head. Never retry against a SHA that is no longer the head, and never drop `--match-head-commit` to get past the error |
@@ -533,7 +555,8 @@ prevent.
 
 ## Verified
 
-Run on the build host when this doc landed:
+Run on the build host when this doc landed; the `check-runs` rows were re-measured on
+2026-12-18:
 
 | Check | Result |
 |---|---|
@@ -541,5 +564,7 @@ Run on the build host when this doc landed:
 | `gh auth status` per profile, `env -i` | ✓ logged in as `m7jay` from `<profile>/home/.config/gh/hosts.yml` |
 | throwaway branch `wt/t_8b5d4ad0-throwaway`, pushed with no `GH_TOKEN` and no `gh` on `PATH` | pushed, then deleted (local and remote) |
 | throwaway PR from that branch, same scrubbed environment | opened (#2), then closed with `--delete-branch` |
-| `gh api .../check-runs` | `403 Resource not accessible by personal access token` (expected) |
+| `gh api .../check-runs`, all four profiles (2026-12-18) | `200`; `[2,"test","GitGuardian Security Checks"]` on `d80e15ce`, both `completed`/`success` |
+| `gh api .../status`, same commit (2026-12-18) | `state: pending`, `total_count: 0` - legacy statuses only; Actions results live on `check-runs` (§1) |
+| gate's own collector for a PR contract, as `pigeon-ops` (2026-12-18) | `required: []`, `No repository-required checks are configured` - hence `local-only` (§1) |
 | token-prefix scan over the tree **and** the full history (`git grep -I -l <prefix>`, `git log -p --all \| grep -c <prefix>`) | clean / `0` |
