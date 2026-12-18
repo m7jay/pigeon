@@ -358,7 +358,7 @@ Checklist:
 
 ## Status
 
-Landed on `feat/m0-skeleton`: the core API (tenants, identity, keys, rate limits),
+Landed on `master`: the core API (tenants, identity, keys, rate limits),
 event types and the transactional outbox, routing and fan-out, the delivery worker
 with signing, leases, retries and the sweeper, the attempt buffer and flusher,
 replay and the inspect API, partitioning and retention by disk, both portals, the
@@ -396,8 +396,14 @@ Not landed, and not to be read as green:
 
 ## Working in the repository
 
-- Conventional Commits, one slice per PR, branched from the default branch
-  (`feat/m0-skeleton`) - never from another slice's branch.
+- Conventional Commits, one slice per PR, branched from `master` - the line of
+  record and the repository's default branch - never from another branch.
+  `feat/m0-skeleton` is frozen and legacy: it is kept only until nothing
+  references it, then deleted, so nothing is branched from it or based on it.
+  Pass the base explicitly (`gh pr create --base master`) so the command states
+  where the change lands; `gh pr edit <number> --base master` retargets a PR
+  opened against another base. See
+  [`docs/worker-git.md`](docs/worker-git.md) §3.
 - `make vet test` before pushing. `make build` and Docker image builds run the
   self-contained Go suite first. `make test` / `make unit-test` runs that same
   suite without Docker. Database-backed acceptance tests skip
